@@ -9,7 +9,7 @@ import pandas as pd
 
 from wetlabtools.plate import Plate
 
-def make_cloning_worklists(df, rxn, settings):
+def make_cloning_worklists(df, rxn, settings, verbose: bool=True):
     """
     Function to create all required worklist files for golden gate or gibson assemblies.
     Individual worklist file for Master Mix distribution, Vector, and Insert.
@@ -59,11 +59,12 @@ def make_cloning_worklists(df, rxn, settings):
     with open(settings['insert_gwl_file'], "w") as fobj:
         fobj.writelines(gwl_lines)
 
-    print(f"wrote {rxn} worklists to {os.path.dirname(settings['mm_gwl_file'])}")
+    if verbose:
+        print(f"wrote {rxn} worklists to {os.path.dirname(settings['mm_gwl_file'])}")
     return rxn_df
 
 
-def make_transformation_worklist(dfs: list[pd.DataFrame], settings):
+def make_transformation_worklist(dfs: list[pd.DataFrame], settings, verbose: bool=True):
 
     cell_gwl_lines = []
     dna_gwl_lines = []
@@ -105,11 +106,12 @@ def make_transformation_worklist(dfs: list[pd.DataFrame], settings):
     with open(settings["dna_distribution_gwl"], "w") as fobj:
         fobj.writelines(dna_gwl_lines)
 
-    print(f"wrote transformation worklists to {os.path.dirname(settings['cell_distribution_gwl'])}")
+    if verbose:
+        print(f"wrote transformation worklists to {os.path.dirname(settings['cell_distribution_gwl'])}")
     return
 
 
-def make_cloning_worklists_from_twist(plate_map_path: str, gwl_output: str, cautios: bool=True) -> pd.DataFrame:
+def make_cloning_worklists_from_twist(plate_map_path: str, gwl_output: str, cautios: bool=True, verbose: bool=True) -> pd.DataFrame:
     """
     Function to convert a plate map from Twist into worklists for cloning on the Tecan Fluent.
     A new directory will be created at the specified location containing all files required to
@@ -164,7 +166,7 @@ def make_cloning_worklists_from_twist(plate_map_path: str, gwl_output: str, caut
     
     # create directory and files
     if cautios & os.path.exists(os.path.join(gwl_output, plate_id)):
-        raise FileExistsError("Output directory already exists. Either disable cautios mode or delete output directory")    
+        raise FileExistsError(f"Output directory for plate {plate_id} already exists in {gwl_output}.")    
     os.makedirs(os.path.join(gwl_output, plate_id), exist_ok=True)
     cloning_summary_file = os.path.join(gwl_output, plate_id, f"{plate_id}_reactions.csv")
     
@@ -201,12 +203,12 @@ def make_cloning_worklists_from_twist(plate_map_path: str, gwl_output: str, caut
     strain_counts = [sum(a) for a in zip(strain_counts1, strain_counts2)]
 
     if n_gga > 0:
-        gga_df = make_cloning_worklists(df, "GGA", gga_settings)
+        gga_df = make_cloning_worklists(df, "GGA", gga_settings, verbose)
     else:
         gga_df = pd.DataFrame()
 
     if n_gib > 0:
-        gib_df = make_cloning_worklists(df, "GIBSON", gibson_settings)
+        gib_df = make_cloning_worklists(df, "GIBSON", gibson_settings, verbose)
     else:
         gib_df = pd.DataFrame()
 
@@ -255,7 +257,7 @@ def make_cloning_worklists_from_twist(plate_map_path: str, gwl_output: str, caut
         "dna_distribution_gwl": os.path.join(gwl_output, plate_id, f"{plate_id}_distribute_dna.gwl")
     }
     if len(transformations) > 0:
-        make_transformation_worklist(transformations, transform_settings)
+        make_transformation_worklist(transformations, transform_settings, verbose)
 
     # summary file
     with open(cloning_summary_file, "w") as fobj:
@@ -297,15 +299,16 @@ def make_cloning_worklists_from_twist(plate_map_path: str, gwl_output: str, caut
         plate.to_plate_map_excel(trf_2_map_xlsx)
 
     # print summary for user
-    summary_df = pd.read_csv(cloning_summary_file)
-    n_plates = 0
-    for column in summary_df[['number_gga', 'number_gibson', 'number_transform_1', 'number_transform_2']]:
-        if summary_df[column].values[0] > 0:
-            n_plates += 1
-    print("\nRequired PCR plates:", n_plates)
-    print("\nSummary:")
-    for column in summary_df.columns:
-        if summary_df[column][0] != 0:
-            print(f"{column}:", summary_df[column][0])
+    if verbose:
+        summary_df = pd.read_csv(cloning_summary_file)
+        n_plates = 0
+        for column in summary_df[['number_gga', 'number_gibson', 'number_transform_1', 'number_transform_2']]:
+            if summary_df[column].values[0] > 0:
+                n_plates += 1
+        print("\nRequired PCR plates:", n_plates)
+        print("\nSummary:")
+        for column in summary_df.columns:
+            if summary_df[column][0] != 0:
+                print(f"{column}:", summary_df[column][0])
     
     return df, cloning_df, transform_1_df, transform_2_df
