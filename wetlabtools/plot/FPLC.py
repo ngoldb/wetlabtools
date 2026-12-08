@@ -3,12 +3,19 @@ Module to plot any kind of chromatogram from FPLC (IMAC, SEC, ...)
 """
 
 # general
+import io
 import os
+import re
 import math
+import struct
+import tarfile
+import zipfile
 import fnmatch
 import warnings
+import xml.etree.ElementTree as ET
 
 # Data handling and plotting
+import numpy as np
 import pandas as pd
 import seaborn as sns
 import matplotlib.pyplot as plt
@@ -24,46 +31,184 @@ bokeh.io.output_notebook()
 
 
 
-def import_fplc(fplc_data: str) -> pd.DataFrame:
+def import_fplc(fplc_data: str, chromatogram: str = 'Chrom.1') -> pd.DataFrame:
     """
-    fplc_data: str, path to the csv file with FPLC data
-    
-    Function to load FPLC data and fix the column headings. Will return a Data Frame.
+    fplc_data: str, path to an exported Äkta / UNICORN run. Supported formats:
+        - UNICORN csv export (tab separated, UTF-16 or UTF-8)
+        - UNICORN 6+ result file (zip archive, *.zip or *.Result)
+    chromatogram: str, name of the chromatogram to read from a result file
+        (ignored for csv exports)
+
+    Function to load FPLC data. Will return a Data Frame with a two level
+    column index (curve name, unit), e.g. ('UV 1_280', 'ml'), ('UV 1_280', 'mAU').
+    Event curves (fractions, injection, run log) are returned as
+    (name, 'ml') and (name, <event type>) columns, e.g. ('Fraction', 'Fraction').
+    Volumes are relative to the injection (injection at 0 ml), as in the csv
+    export. Result files store volumes from the method start, so they are
+    shifted by the volume of the first injection (as Unicorn does).
+
+    Exported UNICORN folders (*.UFol) contain several results and are read
+    with import_fplc_folder().
     """
-    
-    # open csv file and fix header formatting
-    # fixed csv is written to temporary file
-    tmp_file = 'wetlabtools_tmp.csv'
 
-    with open(fplc_data, 'r', encoding='utf16') as read_file, open(tmp_file, 'w') as write_file:
-        for line in read_file:
-            
-            if 'UV' in line:
-                columns = []
-                for entry in line.strip().split('\t'):  
-                    if entry == '' or entry == '\n':
-                        pass
-                    else:
-                        columns.append(entry)
-                        columns.append(entry)
-                
-                write_file.writelines('\t'.join(columns) + '\n')
-                
-            else:
-                write_file.writelines(line)
-                
-    # load data into data frame
-    data = pd.read_csv(tmp_file,
-                    sep='\t',
-                    encoding='utf8',
-                    skiprows=1,
-                    header=[0,1]
-                    )
+    with open(fplc_data, 'rb') as file:
+        magic = file.read(4)
 
-    # remove temporary file
-    os.remove(tmp_file)
+    if magic.startswith(b'PK\x03\x04'):
+        with zipfile.ZipFile(fplc_data) as result:
+            return _read_unicorn_result(result, chromatogram)
+
+    if tarfile.is_tarfile(fplc_data):
+        raise ValueError(f'{fplc_data} is an exported UNICORN folder, use import_fplc_folder() to read it')
+
+    return _read_unicorn_csv(fplc_data)
+
+
+
+def import_fplc_folder(fplc_folder: str, chromatogram: str = 'Chrom.1') -> dict:
+    """
+    fplc_folder: str, path to an exported UNICORN folder (*.UFol)
+    chromatogram: str, name of the chromatogram to read from each result
+
+    Function to load all results of an exported UNICORN folder. Will return a
+    dictionary {result name: Data Frame}, the Data Frames are formatted as
+    returned by import_fplc().
+    """
+
+    results = {}
+    with tarfile.open(fplc_folder) as folder:
+        for member in folder.getmembers():
+            if not (member.isfile() and member.name.endswith('.Result')):
+                continue
+            # <result name>.<UNICORN id>.Result
+            name = re.sub(r'\.\d+\.Result$', '', os.path.basename(member.name))
+            with zipfile.ZipFile(io.BytesIO(folder.extractfile(member).read())) as result:
+                results[name] = _read_unicorn_result(result, chromatogram)
+
+    return results
+
+
+
+def _read_unicorn_csv(fplc_data: str) -> pd.DataFrame:
+    """Read a UNICORN csv export (row 1: curve names, row 2: units, then data)"""
+
+    with open(fplc_data, 'rb') as file:
+        raw = file.read()
+    encoding = 'utf-16' if raw.startswith((b'\xff\xfe', b'\xfe\xff')) else 'utf-8-sig'
+    lines = raw.decode(encoding).splitlines()
+
+    # every curve occupies two columns (x and y) but is only named once
+    names = [entry for entry in lines[1].split('\t') if entry.strip()]
+    units = lines[2].split('\t')[:2 * len(names)]
+    columns = pd.MultiIndex.from_arrays([[name for name in names for _ in range(2)], units])
+
+    data = pd.read_csv(io.StringIO('\n'.join(lines[3:])),
+                       sep='\t',
+                       header=None,
+                       usecols=range(len(columns))
+                       )
+    data.columns = columns
 
     return data
+
+
+
+def _read_unicorn_result(result: zipfile.ZipFile, chromatogram: str = 'Chrom.1') -> pd.DataFrame:
+    """Read one chromatogram of an opened UNICORN 6+ result file"""
+
+    xml_file = f'{chromatogram}.Xml'
+    if xml_file not in result.namelist():
+        available = [name[:-4] for name in result.namelist() if name.endswith('.Xml')]
+        raise ValueError(f'Chromatogram {chromatogram} not found, available: {available}')
+    root = ET.fromstring(result.read(xml_file))
+
+    columns, series = [], []
+
+    # continuous curves (UV, conductivity, pressure, ...): stored in nested
+    # zip archives holding the volumes and amplitudes as binary arrays
+    for curve in root.iter('Curve'):
+        points = curve.findall('CurvePoints/CurvePoint')
+        if not points:
+            continue
+        full_res = [p for p in points if p.findtext('IsFullResolution') == 'true']
+        curve_file = (full_res or points)[0].findtext('BinaryCurvePointsFileName')
+        name = curve.findtext('Name')
+
+        try:
+            with _open_padded_zip(result.read(curve_file)) as curve_data:
+                amplitudes = _read_net_array(curve_data.read('CoordinateData.Amplitudes'))
+                if 'CoordinateData.Volumes' in curve_data.namelist():
+                    volumes = _read_net_array(curve_data.read('CoordinateData.Volumes'))
+                else:
+                    # derived curves (e.g. baseline corrected UV) are stored on an equidistant volume axis
+                    start = float(curve.findtext('DistanceToStartPoint'))
+                    step = float(curve.findtext('DistanceBetweenPoints'))
+                    volumes = start + step * np.arange(len(amplitudes))
+        except (zipfile.BadZipFile, KeyError, ValueError, TypeError) as error:
+            warnings.warn(f'Skipping unreadable curve {name} ({curve_file}): {error}')
+            continue
+
+        columns += [(name, curve.findtext('VolumeUnit') or ''), (name, curve.findtext('AmplitudeUnit') or '')]
+        series += [pd.Series(volumes), pd.Series(amplitudes)]
+
+    # event curves (Fraction, Injection, Logbook): volume and text per event,
+    # the event type is used as unit like in the csv export
+    for event_curve in root.iter('EventCurve'):
+        events = event_curve.findall('Events/Event')
+        name = event_curve.findtext('Name')
+        columns += [(name, event_curve.findtext('VolumeUnit') or ''), (name, event_curve.get('EventCurveType'))]
+        series += [pd.Series([float(e.findtext('EventVolume')) for e in events], dtype=float),
+                   pd.Series([e.findtext('EventText') or '' for e in events], dtype=object)]
+
+    # volumes relative to the injection (injection at 0 ml) as in the csv export
+    injections = [float(e.findtext('EventVolume'))
+                  for event_curve in root.iter('EventCurve') if event_curve.get('EventCurveType') == 'Injection'
+                  for e in event_curve.findall('Events/Event')]
+    if injections:
+        for i, (name, unit) in enumerate(columns):
+            if i % 2 == 0:   # first column of each curve holds the volumes
+                series[i] = series[i] - injections[0]
+
+    data = pd.concat(series, axis=1, ignore_index=True)
+    data.columns = pd.MultiIndex.from_tuples(columns)
+
+    return data
+
+
+
+def _open_padded_zip(buffer: bytes) -> zipfile.ZipFile:
+    """
+    Open a zip archive stored in memory. Curve archives in UNICORN result files
+    can be padded with zeros after the end of central directory record, which
+    prevents zipfile from finding it, so the padding is removed first.
+    """
+
+    end = buffer.rfind(b'PK\x05\x06')
+    if end >= 0:
+        comment_length = struct.unpack_from('<H', buffer, end + 20)[0]
+        buffer = buffer[:end + 22 + comment_length]
+
+    return zipfile.ZipFile(io.BytesIO(buffer))
+
+
+
+def _read_net_array(buffer: bytes) -> np.ndarray:
+    """
+    Decode a one-dimensional numeric array serialized with the .NET
+    BinaryFormatter (as stored in UNICORN result files):
+    17 byte header, record type 0x0F (ArraySinglePrimitive), object id (int32),
+    length (int32), primitive type (1 byte), values, message end (0x0B)
+    """
+
+    if len(buffer) < 27 or buffer[17] != 0x0F:
+        raise ValueError('Unexpected binary curve format in UNICORN result file')
+
+    length = struct.unpack_from('<i', buffer, 22)[0]
+    dtypes = {0x06: '<f8', 0x08: '<i4', 0x0B: '<f4'}
+    if buffer[26] not in dtypes:
+        raise ValueError(f'Unsupported data type {buffer[26]} in UNICORN result file')
+
+    return np.frombuffer(buffer, dtype=dtypes[buffer[26]], count=length, offset=27).astype(float)
 
 
 
